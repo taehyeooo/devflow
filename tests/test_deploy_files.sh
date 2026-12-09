@@ -385,6 +385,31 @@ check "종료 코드 0" '[ "$(code)" = 0 ]'
 check "jar·파일 모두 교체" '[ "$(cat "$T/server/app.jar")" = jar-v2 ] && [ "$(cat "$RDIR/b.py")" = "print('"'"'b new'"'"')" ]'
 teardown
 
+echo "(M1) swapCmd 가 없거나 빈 문자열·null 이면 기본 jar 백업을 만든다(files 없을 때)"
+for sc in 없음 '""' null; do
+  setup
+  [ "$sc" = 없음 ] || { jq --argjson v "$sc" '.deploy.swapCmd = $v' "$DEVFLOW_CONFIG" > "$T/c2" && mv "$T/c2" "$DEVFLOW_CONFIG"; }
+  run --skip-build
+  check "swapCmd $sc: 종료 코드 0·jar 교체" '[ "$(code)" = 0 ] && [ "$(cat "$T/server/app.jar")" = jar-v2 ]'
+  check "swapCmd $sc: jar 백업에 예전 내용" '[ "$(cat "$T/server"/app.jar.bak-* 2>/dev/null)" = jar-v1 ]'
+  teardown
+done
+
+echo "(M2) jar 교체 단계 실패 — 기본 설정은 되돌리기 안내, 사용자 swapCmd 는 백업부터 확인하라고 안내"
+setup
+FAKE_INSTALL_FAIL_ON="app.jar" run --skip-build
+check "기본 swapCmd: jar 교체 단계 안내·되돌리기 성공" '[ "$(code)" != 0 ] && grep -q "jar 교체 단계에서 실패" "$T/out" && ! grep -q "사용자 교체 명령" "$T/out" && rollback && rollback_ok && [ "$(cat "$T/server/app.jar")" = jar-v1 ]'
+teardown
+for wf in "" with_files; do
+  setup $wf
+  jq '.deploy.swapCmd = "sudo cp -p {remote} {backup}; sudo install -o {owner} -g {owner} -m 644 {tmp} {remote}"' "$DEVFLOW_CONFIG" > "$T/c2" && mv "$T/c2" "$DEVFLOW_CONFIG"
+  FAKE_CP_FAIL_ON="app.jar.bak-" run --skip-build
+  check "사용자 swapCmd 실패(${wf:-files 없음}): 종료 코드 0 아님·jar 그대로" '[ "$(code)" != 0 ] && [ "$(cat "$T/server/app.jar")" = jar-v1 ]'
+  check "사용자 swapCmd 실패(${wf:-files 없음}): 백업부터 확인하라는 안내" 'grep -q "사용자 교체 명령 단계에서 실패 — 백업 파일이 온전한지 먼저 확인한 뒤 되돌리기: ssh " "$T/out"'
+  check "사용자 swapCmd 실패(${wf:-files 없음}): 바로 되돌리라는 jar 교체 안내 없음" '! grep -q "jar 교체 단계에서 실패" "$T/out"'
+  teardown
+done
+
 echo "(g) 원격 경로 검사"
 setup with_files "/opt/app/../etc"
 run --dry-run

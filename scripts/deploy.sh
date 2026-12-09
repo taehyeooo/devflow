@@ -259,7 +259,9 @@ step "백업 → 교체 → 재시작 (백업: $BACKUP)"
 fill() { local t=$1; t=${t//\{tmp\}/$TMP}; t=${t//\{remote\}/$REMOTE}; t=${t//\{backup\}/$BACKUP}; t=${t//\{owner\}/$OWNER}; t=${t//\{service\}/$SERVICE}; echo "$t"; }
 # 기본 jar 백업은 backupCmd 로 따로 둔다(임시 이름 → mv 로 확정). swapCmd 를 바꿔 쓰는 설정은 그 안에서
 # 백업하므로, backupCmd 를 따로 적지 않았으면 기본 백업을 덧붙이지 않는다.
-if jq -e '.deploy | has("swapCmd")' "$conf" >/dev/null; then BKDEF=""; else BKDEF='sudo cp -p {remote} {backup}.tmp; sudo mv {backup}.tmp {backup}'; fi
+# swapCmd 가 빈 문자열·null 이면 아래 SWAP 처럼 기본 swap 을 쓰므로, 판정도 값이 비어 있지 않은지로 한다.
+USER_SWAP=""; [ -z "$(d swapCmd)" ] || USER_SWAP=1
+if [ -n "$USER_SWAP" ]; then BKDEF=""; else BKDEF='sudo cp -p {remote} {backup}.tmp; sudo mv {backup}.tmp {backup}'; fi
 JAR_BACKUP=$(fill "$(d backupCmd "$BKDEF")")
 SWAP=$(fill "$(d swapCmd 'sudo install -o {owner} -g {owner} -m 644 {tmp} {remote}; rm -f {tmp}')")
 RESTART=$(fill "$(d restartCmd 'sudo systemctl restart {service}')")
@@ -286,7 +288,13 @@ if [ "$rc" != 0 ]; then
     "") echo "서버 명령이 시작되지 않았습니다 — 서버는 바뀌지 않았습니다. 되돌리지 마세요. 원인을 고친 뒤 다시 배포하세요." >&2 ;;
     backup) echo "백업 단계에서 실패했습니다 — 운영 중인 jar·파일은 바뀌지 않았습니다. 되돌리지 마세요(덜 만들어진 백업으로 덮을 수 있습니다). 원인(디스크 공간·권한 등)을 고친 뒤 다시 배포하세요." >&2 ;;
     swap-files) echo "파일 교체 단계에서 실패했습니다 — 같이 올릴 파일 일부만 바뀌었을 수 있습니다(jar·서비스는 그대로). 되돌리기: ssh $HOST $(q "$FILES_ROLLBACK")" >&2 ;;
-    swap-jar) echo "jar 교체 단계에서 실패했습니다 — 일부만 바뀌었을 수 있습니다. 되돌리기: ssh $HOST $(q "$ROLLBACK")" >&2 ;;
+    swap-jar)
+      # 사용자 swapCmd 는 그 안에서 스스로 백업할 수 있어, 실패했다면 백업이 잘렸을 수 있다
+      if [ -n "$USER_SWAP" ]; then
+        echo "사용자 교체 명령 단계에서 실패 — 백업 파일이 온전한지 먼저 확인한 뒤 되돌리기: ssh $HOST $(q "$ROLLBACK")" >&2
+      else
+        echo "jar 교체 단계에서 실패했습니다 — 일부만 바뀌었을 수 있습니다. 되돌리기: ssh $HOST $(q "$ROLLBACK")" >&2
+      fi ;;
     *) echo "재시작 단계에서 실패했습니다 — 새 jar·파일로 바뀐 상태입니다. 되돌리기: ssh $HOST $(q "$ROLLBACK")" >&2 ;;
   esac
   exit 1
