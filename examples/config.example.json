@@ -19,6 +19,9 @@
       { "name": "인증 없는 요청 401", "cmd": "curl -s -o /dev/null -w %{http_code} https://example.com/api/me", "expect": "401" },
       { "name": "세션 쿠키 0개", "cmd": "curl -s -D - -o /dev/null https://example.com/api/me | grep -ci set-cookie", "expect": "0" }
     ],
+    "files": [
+      { "src": "scripts/analysis", "include": "*.py", "remote": "/opt/my-app/analysis" }
+    ],
     "log": "~/.config/devflow/my-app-deploys.log"
   },
   "qa": {
