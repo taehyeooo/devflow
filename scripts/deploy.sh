@@ -72,10 +72,13 @@ if [ "$NB" -gt 0 ]; then
 fi
 label() { echo "${B_SRC[$1]}/${B_INC[$1]} → ${B_REM[$1]}"; }
 # 서버 폴더 바로 아래 파일의 해시 → "해시<TAB>이름". 폴더가 없으면 빈 출력(첫 배포),
-# 있는데 들어가거나 읽을 수 없으면 2(권한 — 기존 파일을 '새 파일'로 보고 백업 없이 덮어쓰면 안 되니까), ssh 실패면 1
+# 확인할 수 없으면 2(기존 파일을 '새 파일'로 보고 백업 없이 덮어쓰면 안 되니까), ssh 실패면 1.
+# 존재·목록·해시는 교체와 같은 sudo 로 본다 — ssh 사용자가 상위 폴더를 못 지나가면 [ -e ] 가 거짓이 되어
+# 첫 배포로 판정했다. sudo 를 못 쓰거나, 폴더가 아닌 것이 있거나, 읽지 못하면 2.
 remote_hashes() {
   local out line rc d; d=$(q "$1")
-  out=$("${SSH[@]}" "if [ ! -e $d ] && [ ! -L $d ]; then exit 0; fi; cd $d 2>/dev/null || exit 3; find . -maxdepth 1 -type f -exec sha256sum {} + || exit 3") || {
+  out=$("${SSH[@]}" "sudo -n true || exit 3; if sudo -n test -d $d; then :; elif sudo -n test -e $d || sudo -n test -L $d; then exit 3; else exit 0; fi
+sudo -n sh -c 'cd \"\$1\" && find . -maxdepth 1 -type f -exec sha256sum {} +' _ $d || exit 3") || {
     rc=$?; [ "$rc" = 3 ] && return 2; return 1; }
   [ -n "$out" ] || return 0
   while IFS= read -r line; do
@@ -218,21 +221,23 @@ if [ "$NB" -gt 0 ]; then
   while [ "$i" -lt "$NB" ]; do
     rc=0; remote_hashes "${B_REM[i]}" > "$WORK/b$i/remote" || rc=$?
     if [ "$rc" != 0 ]; then
-      if [ "$rc" = 2 ]; then echo "서버 폴더에 들어갈 수 없습니다(권한·파일 여부 확인): ${B_REM[i]} — 기존 파일을 백업 없이 덮어쓸 수 있어 멈춥니다." >&2
+      if [ "$rc" = 2 ]; then echo "서버 폴더에 들어갈 수 없습니다(sudo 권한·폴더 여부 확인): ${B_REM[i]} — 기존 파일을 백업 없이 덮어쓸 수 있어 멈춥니다." >&2
       else echo "서버 파일 해시를 읽지 못했습니다: ${B_REM[i]}" >&2; fi
       "${SSH[@]}" "rm -rf $FTMP" || true; exit 1
     fi
     diff_names "$WORK/b$i/remote" "$WORK/b$i/local" > "$WORK/b$i/changed"
     rq=$(q "${B_REM[i]}"); oq=$(q "$OWNER")
-    FILES_BACKUP+="[ -d $rq ] || sudo install -d -o $oq -g $oq -m 755 $rq; "
+    FILES_SWAP+="sudo test -d $rq || sudo install -d -o $oq -g $oq -m 755 $rq; "
     while IFS= read -r n; do
       dst=$(q "${B_REM[i]}/$n"); bak=$(q "${B_REM[i]}/$n.bak-$STAMP")
       k=$(n="$n" awk -F'\t' '$2==ENVIRON["n"]{print NR; exit}' "$WORK/b$i/local")
       if cut -f2 "$WORK/b$i/remote" | grep -qxF -- "$n"; then
-        # 백업은 교체를 시작하기 전에 전부 끝낸다. 되돌리기는 백업이 있는 것만(교체가 도중에 멈춘 경우)
-        FILES_BACKUP+="sudo cp -p $dst $bak; "; FILES_ROLLBACK+="[ ! -e $bak ] || sudo cp -p $bak $dst; "
+        # 백업은 교체를 시작하기 전에 전부 끝낸다. 임시 이름으로 복사한 뒤 mv 로 확정해, 복사가 도중에
+        # 실패해도 잘린 파일이 백업 이름으로 남지 않게 한다. 교체 단계에 들어갔다면 백업은 전부 있다.
+        FILES_BACKUP+="sudo cp -p $dst $(q "${B_REM[i]}/$n.bak-$STAMP.tmp"); sudo mv $(q "${B_REM[i]}/$n.bak-$STAMP.tmp") $bak; "
+        FILES_ROLLBACK+="sudo cp -p $bak $dst; "
         # 기존 파일의 모드(실행 비트 등)는 그대로 둔다
-        FILES_SWAP+="sudo install -o $oq -g $oq -m \"\$(stat -c %a $dst)\" $(q "$FTMP/b$i/$k") $dst; "
+        FILES_SWAP+="sudo install -o $oq -g $oq -m \"\$(sudo stat -c %a $dst)\" $(q "$FTMP/b$i/$k") $dst; "
       else
         FILES_ROLLBACK+="sudo rm -f $dst; "   # 이번에 새로 생긴 파일
         FILES_SWAP+="sudo install -o $oq -g $oq -m 644 $(q "$FTMP/b$i/$k") $dst; "
@@ -252,19 +257,40 @@ lap transfer
 step "백업 → 교체 → 재시작 (백업: $BACKUP)"
 # 서버에서 하는 일은 설정으로 바꿀 수 있다(기본: 단일 파일 + systemd). {tmp} {remote} {backup} {owner} {service} 를 채워 넣는다.
 fill() { local t=$1; t=${t//\{tmp\}/$TMP}; t=${t//\{remote\}/$REMOTE}; t=${t//\{backup\}/$BACKUP}; t=${t//\{owner\}/$OWNER}; t=${t//\{service\}/$SERVICE}; echo "$t"; }
-SWAP=$(fill "$(d swapCmd 'sudo cp -p {remote} {backup}; sudo install -o {owner} -g {owner} -m 644 {tmp} {remote}; rm -f {tmp}')")
+# 기본 jar 백업은 backupCmd 로 따로 둔다(임시 이름 → mv 로 확정). swapCmd 를 바꿔 쓰는 설정은 그 안에서
+# 백업하므로, backupCmd 를 따로 적지 않았으면 기본 백업을 덧붙이지 않는다.
+if jq -e '.deploy | has("swapCmd")' "$conf" >/dev/null; then BKDEF=""; else BKDEF='sudo cp -p {remote} {backup}.tmp; sudo mv {backup}.tmp {backup}'; fi
+JAR_BACKUP=$(fill "$(d backupCmd "$BKDEF")")
+SWAP=$(fill "$(d swapCmd 'sudo install -o {owner} -g {owner} -m 644 {tmp} {remote}; rm -f {tmp}')")
 RESTART=$(fill "$(d restartCmd 'sudo systemctl restart {service}')")
 ROLLBACK=$(fill "$(d rollbackCmd 'sudo cp -p {backup} {remote} && sudo systemctl restart {service}')")
 # 같이 올릴 파일 교체는 swapCmd와 따로 붙인다(사용자가 swapCmd를 바꿔도 겹치지 않게).
-# 순서: 파일 백업 전부 → 파일 교체 → jar 교체 → 재시작. 파일 쪽이 실패하면 jar는 그대로 남는다.
-# 서버 명령이 도중에 실패하면 반쯤 바뀐 상태일 수 있으니 되돌리기 명령을 보여 주고 멈춘다.
+# 순서: 백업 전부(파일·jar) → 파일 교체 → jar 교체 → 재시작. 파일 쪽이 실패하면 jar는 그대로 남는다.
+# 서버 명령은 단계에 들어갈 때마다 단계 이름을 echo 한다. 실패하면 마지막 단계에 맞춰 안내한다:
+# 백업 단계까지는 운영 파일이 바뀌지 않았으므로 되돌리지 말라고(덜 만들어진 백업으로 덮지 않게),
+# 그 뒤로는 그 단계에서 실제로 되는 되돌리기 명령을 보여 준다.
+st() { echo "echo DEVFLOW_STAGE=$1; "; }
+CMD="set -e; $(st backup)${FILES_BACKUP}${JAR_BACKUP:+$JAR_BACKUP; }"
 if [ "$NB" -gt 0 ]; then
-  ROLLBACK="$FILES_ROLLBACK$ROLLBACK"
-  CMD="set -e; $FILES_BACKUP$FILES_SWAP; $SWAP; $RESTART"
-else
-  CMD="set -e; $SWAP; $RESTART"
+  CMD+="$(st swap-files)$FILES_SWAP; "
+  FILES_ROLLBACK=${FILES_ROLLBACK%; }
+  ROLLBACK="${FILES_ROLLBACK:+$FILES_ROLLBACK; }$ROLLBACK"
 fi
-"${SSH[@]}" "$CMD" || { echo "서버에서 교체·재시작 도중 실패했습니다 — 일부만 바뀌었을 수 있습니다. 되돌리기: ssh $HOST $(q "$ROLLBACK")" >&2; exit 1; }
+CMD+="$(st swap-jar)$SWAP; $(st restart)$RESTART; echo DEVFLOW_STAGE=done"
+rc=0; out=$("${SSH[@]}" "$CMD") || rc=$?
+[ -z "$out" ] || grep -v '^DEVFLOW_STAGE=' <<< "$out" || true
+if [ "$rc" != 0 ]; then
+  stage=$(sed -n 's/^DEVFLOW_STAGE=//p' <<< "$out" | tail -1)
+  [ "$rc" != 255 ] || echo "(ssh 연결 오류 — 마지막으로 확인된 단계: ${stage:-없음})" >&2
+  case "$stage" in
+    "") echo "서버 명령이 시작되지 않았습니다 — 서버는 바뀌지 않았습니다. 되돌리지 마세요. 원인을 고친 뒤 다시 배포하세요." >&2 ;;
+    backup) echo "백업 단계에서 실패했습니다 — 운영 중인 jar·파일은 바뀌지 않았습니다. 되돌리지 마세요(덜 만들어진 백업으로 덮을 수 있습니다). 원인(디스크 공간·권한 등)을 고친 뒤 다시 배포하세요." >&2 ;;
+    swap-files) echo "파일 교체 단계에서 실패했습니다 — 같이 올릴 파일 일부만 바뀌었을 수 있습니다(jar·서비스는 그대로). 되돌리기: ssh $HOST $(q "$FILES_ROLLBACK")" >&2 ;;
+    swap-jar) echo "jar 교체 단계에서 실패했습니다 — 일부만 바뀌었을 수 있습니다. 되돌리기: ssh $HOST $(q "$ROLLBACK")" >&2 ;;
+    *) echo "재시작 단계에서 실패했습니다 — 새 jar·파일로 바뀐 상태입니다. 되돌리기: ssh $HOST $(q "$ROLLBACK")" >&2 ;;
+  esac
+  exit 1
+fi
 restart=$(date +%s)
 lap swap
 

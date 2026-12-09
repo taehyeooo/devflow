@@ -38,7 +38,21 @@ fi
 EOF
 cat > "$FAKEBIN/sudo" <<'EOF'
 #!/usr/bin/env bash
+[ "${1:-}" = -n ] && shift
+# FAKE_SUDO_FAIL: sudo 를 쓸 수 없는 서버(비밀번호 필요 등)
+[ -n "${FAKE_SUDO_FAIL:-}" ] && { echo "sudo: a password is required (가짜)" >&2; exit 1; }
+# FAKE_LOCKED_DIR: ssh 사용자는 못 지나가지만 root 는 지나가는 폴더 — sudo 로 부를 때만 잠깐 열어 root 를 흉내
+if [ -n "${FAKE_LOCKED_DIR:-}" ]; then chmod 755 "$FAKE_LOCKED_DIR"; "$@"; rc=$?; chmod 000 "$FAKE_LOCKED_DIR"; exit $rc; fi
 exec "$@"
+EOF
+cat > "$FAKEBIN/cp" <<'EOF'
+#!/usr/bin/env bash
+# FAKE_CP_FAIL_ON: 대상 경로에 이 글자가 들어 있으면 앞부분만 쓰고 실패(디스크 부족으로 백업이 잘린 것처럼)
+last=${!#}
+if [ -n "${FAKE_CP_FAIL_ON:-}" ] && [[ $last == *"$FAKE_CP_FAIL_ON"* ]]; then
+  head -c 3 "${@: -2:1}" > "$last"; echo "cp: 가짜 실패(디스크 부족)" >&2; exit 1
+fi
+exec /bin/cp "$@"
 EOF
 cat > "$FAKEBIN/install" <<'EOF'
 #!/usr/bin/env bash
@@ -110,7 +124,9 @@ run() { (cd "$REPO" && bash "$DEPLOY" "$@") > "$T/out" 2>&1; echo $? > "$T/code"
 code() { cat "$T/code"; }
 mode() { stat -c %a "$1" 2>/dev/null || /usr/bin/stat -f %Lp "$1"; }
 # 출력에 나온 마지막 되돌리기 명령을 가짜 ssh 로 실제 실행한다
-rollback() { local rb; rb=$(grep "되돌리기: " "$T/out" | tail -1 | sed 's/.*되돌리기: //'); [ -n "$rb" ] || return 1; (eval "$rb") >> "$T/rollback.out" 2>&1 || true; }
+# 종료 코드는 $T/rollback.rc 에(되돌리기가 그 단계에서 실제로 성공해야 한다)
+rollback() { local rb rc=0; rb=$(grep "되돌리기: " "$T/out" | tail -1 | sed 's/.*되돌리기: //'); [ -n "$rb" ] || return 1; (eval "$rb") > "$T/rollback.out" 2>&1 || rc=$?; echo "$rc" > "$T/rollback.rc"; }
+rollback_ok() { [ "$(cat "$T/rollback.rc")" = 0 ] && [ ! -s "$T/rollback.out" ]; }
 # 서버가 하나도 안 바뀌었는지(jar·b.py·새 파일·재시작)
 untouched() { [ "$(cat "$T/server/app.jar")" = jar-v1 ] && [ "$(cat "$RDIR/b.py")" = "print('b old')" ] && [ ! -e "$RDIR/공백 이름.py" ] && [ ! -s "$FAKE_LOG/systemctl.log" ]; }
 norm() { sed -E 's/bak-[0-9]{8}-[0-9]{6}/bak-STAMP/g; s/^\[[0-9:]+\]/[T]/; s/-[0-9]{8}-[0-9]{6}-files/-STAMP-files/g' "$@"; }
@@ -122,9 +138,10 @@ setup
 C=$(git -C "$REPO" rev-parse --short HEAD)
 run --skip-build
 check "종료 코드 0" '[ "$(code)" = 0 ]'
-check "ssh 명령이 예전과 같음" 'diff <(cat <<"EOF"
+# 서버 명령만 일부러 바뀜: 백업을 임시 이름으로 만든 뒤 mv 로 확정하고, 실패 안내를 단계별로 하려고 단계 이름을 echo 한다
+check "ssh 명령: 예전 순서 그대로 + 백업 원자적 확정·단계 표시" 'diff <(cat <<"EOF"
 sha256sum /tmp/devflow-@C.jar | cut -c1-16
-set -e; sudo cp -p @T/server/app.jar @T/server/app.jar.bak-STAMP; sudo install -o myapp -g myapp -m 644 /tmp/devflow-@C.jar @T/server/app.jar; rm -f /tmp/devflow-@C.jar; sudo systemctl restart my-app
+set -e; echo DEVFLOW_STAGE=backup; sudo cp -p @T/server/app.jar @T/server/app.jar.bak-STAMP.tmp; sudo mv @T/server/app.jar.bak-STAMP.tmp @T/server/app.jar.bak-STAMP; echo DEVFLOW_STAGE=swap-jar; sudo install -o myapp -g myapp -m 644 /tmp/devflow-@C.jar @T/server/app.jar; rm -f /tmp/devflow-@C.jar; echo DEVFLOW_STAGE=restart; sudo systemctl restart my-app; echo DEVFLOW_STAGE=done
 EOF
 ) <(fixed < "$FAKE_LOG/ssh.log")'
 check "scp 전송이 예전과 같음(jar 하나)" '[ "$(fixed < "$FAKE_LOG/scp.log")" = "/tmp/devflow-@C.jar" ]'
@@ -206,6 +223,7 @@ check "되돌리기에 b.py 복원" 'grep "되돌리기" "$T/out" | grep -q "b.p
 check "되돌리기에 같은 a.py 는 없음" '! grep "되돌리기" "$T/out" | grep -q "a.py"'
 check "되돌리기 전: jar·b.py 새것, 새 파일 있음" '[ "$(cat "$T/server/app.jar")" = jar-v2 ] && [ "$(cat "$RDIR/b.py")" = "print('"'"'b new'"'"')" ] && [ -f "$RDIR/공백 이름.py" ]'
 rollback
+check "되돌리기 명령 종료 코드 0·오류 없음" 'rollback_ok'
 check "되돌리기 실행 → jar v1" '[ "$(cat "$T/server/app.jar")" = jar-v1 ]'
 check "되돌리기 실행 → b.py 예전 내용" '[ "$(cat "$RDIR/b.py")" = "print('"'"'b old'"'"')" ]'
 check "되돌리기 실행 → 이번에 생긴 파일 삭제" '[ ! -e "$RDIR/공백 이름.py" ]'
@@ -260,7 +278,11 @@ check "종료 코드 0 아님" '[ "$(code)" != 0 ]'
 check "jar 그대로(파일 교체가 jar 교체보다 먼저)" '[ "$(cat "$T/server/app.jar")" = jar-v1 ]'
 check "재시작 안 함" '[ ! -s "$FAKE_LOG/systemctl.log" ]'
 check "되돌리기 안내" 'grep -q "되돌리기: ssh " "$T/out"'
+check "파일 교체 단계에서 실패했다고 알림" 'grep -q "파일 교체 단계에서 실패" "$T/out"'
+check "되돌리기에 jar·재시작은 없음(jar 는 아직 그대로)" '! grep "되돌리기: ssh " "$T/out" | grep -q "app.jar" && ! grep "되돌리기: ssh " "$T/out" | grep -q "systemctl"'
+check "되돌리기 전: b.py 새 내용·백업 있음" '[ "$(cat "$RDIR/b.py")" = "print('"'"'b new'"'"')" ] && [ -f "$RDIR"/b.py.bak-* ]'
 rollback
+check "되돌리기 명령 종료 코드 0·오류 없음" 'rollback_ok'
 check "되돌리기 실행 → b.py 예전 내용" '[ "$(cat "$RDIR/b.py")" = "print('"'"'b old'"'"')" ]'
 check "되돌리기 실행 → 새 파일 없음, jar v1" '[ ! -e "$RDIR/공백 이름.py" ] && [ "$(cat "$T/server/app.jar")" = jar-v1 ]'
 teardown
@@ -271,8 +293,56 @@ jq '.deploy.restartCmd = "false"' "$DEVFLOW_CONFIG" > "$T/c2" && mv "$T/c2" "$DE
 run --skip-build
 check "종료 코드 0 아님" '[ "$(code)" != 0 ]'
 check "되돌리기 안내에 jar·b.py" 'grep "되돌리기: ssh " "$T/out" | grep -q "app.jar.bak-" && grep "되돌리기: ssh " "$T/out" | grep -q "b.py.bak-"'
+check "재시작 단계에서 실패했다고 알림" 'grep -q "재시작 단계에서 실패" "$T/out"'
 rollback
+check "되돌리기 명령 종료 코드 0·오류 없음" 'rollback_ok'
 check "되돌리기 실행 → jar v1·b.py 예전·새 파일 없음" '[ "$(cat "$T/server/app.jar")" = jar-v1 ] && [ "$(cat "$RDIR/b.py")" = "print('"'"'b old'"'"')" ] && [ ! -e "$RDIR/공백 이름.py" ]'
+teardown
+
+echo "(N2) 백업 단계에서 실패(백업이 잘림) → 서버 그대로, 되돌리지 말라고 안내, 잘린 백업은 백업 이름으로 남지 않음"
+setup with_files
+FAKE_CP_FAIL_ON="b.py.bak-" run --skip-build
+check "종료 코드 0 아님" '[ "$(code)" != 0 ]'
+check "백업 단계에서 실패·되돌리지 말라는 안내" 'grep -q "백업 단계에서 실패" "$T/out" && grep -q "되돌리지 마세요" "$T/out"'
+check "되돌리기 명령을 보여 주지 않음" '! grep -q "되돌리기: ssh " "$T/out"'
+check "서버 그대로(jar·파일·재시작 없음)" 'untouched'
+check "잘린 백업이 b.py.bak-STAMP 이름으로 남지 않음" '! ls "$RDIR" | grep -qE "^b\.py\.bak-[0-9]{8}-[0-9]{6}$"'
+teardown
+setup
+FAKE_CP_FAIL_ON="app.jar.bak-" run --skip-build
+check "files 없을 때도: 백업 단계 실패 안내·되돌리기 없음" '[ "$(code)" != 0 ] && grep -q "백업 단계에서 실패" "$T/out" && ! grep -q "되돌리기: ssh " "$T/out"'
+check "files 없을 때도: jar 그대로·재시작 없음·잘린 jar 백업 없음" '[ "$(cat "$T/server/app.jar")" = jar-v1 ] && [ ! -s "$FAKE_LOG/systemctl.log" ] && ! ls "$T/server" | grep -qE "^app\.jar\.bak-[0-9]{8}-[0-9]{6}$"'
+teardown
+setup
+jq '.deploy.restartCmd = "false"' "$DEVFLOW_CONFIG" > "$T/c2" && mv "$T/c2" "$DEVFLOW_CONFIG"
+run --skip-build
+check "files 없을 때 재시작 실패: 단계 안내·되돌리기 성공" 'grep -q "재시작 단계에서 실패" "$T/out" && rollback && rollback_ok && [ "$(cat "$T/server/app.jar")" = jar-v1 ]'
+teardown
+
+echo "(N1) 상위 폴더를 ssh 사용자가 못 지나가도 sudo 로 확인 — 첫 배포로 보지 않고 바뀐 파일을 백업"
+setup with_files
+P="$T/서버 폴더"; chmod 000 "$P"
+FAKE_LOCKED_DIR="$P" run --dry-run; cp "$T/out" "$T/dry.out"
+FAKE_LOCKED_DIR="$P" run --skip-build
+chmod 755 "$P"
+check "dry-run: b.py 는 내용 다름(새 파일 아님), 다른 파일 2개" 'grep -q "b.py (내용 다름)" "$T/dry.out" && grep -q "서버와 내용이 다른 파일 2개" "$T/dry.out"'
+check "배포 종료 코드 0" '[ "$(code)" = 0 ]'
+check "b.py 백업에 예전 내용" '[ "$(cat "$RDIR"/b.py.bak-*)" = "print('"'"'b old'"'"')" ]'
+check "같은 a.py 는 백업 없음" '! ls "$RDIR" | grep -q "^a\.py\.bak-"'
+teardown
+echo "(N1) sudo 로도 확인하지 못하면 멈춤"
+setup with_files
+FAKE_SUDO_FAIL=1 run --dry-run; cp "$T/out" "$T/dry.out"
+FAKE_SUDO_FAIL=1 run --skip-build
+check "dry-run 은 들어갈 수 없다고 알림" 'grep -q "들어갈 수 없" "$T/dry.out"'
+check "배포 멈춤·교체 명령 안 보냄·서버 그대로" '[ "$(code)" != 0 ] && grep -q "들어갈 수 없" "$T/out" && ! grep -q "install" "$FAKE_LOG/ssh.log" && untouched'
+teardown
+echo "(N1) remote 가 폴더가 아니라 파일이면 멈춤"
+setup with_files
+echo x > "$T/remote-file"
+jq --arg r "$T/remote-file" '.deploy.files[0].remote = $r' "$DEVFLOW_CONFIG" > "$T/c2" && mv "$T/c2" "$DEVFLOW_CONFIG"
+run --skip-build
+check "멈춤·파일 그대로" '[ "$(code)" != 0 ] && grep -q "들어갈 수 없" "$T/out" && [ "$(cat "$T/remote-file")" = x ] && [ "$(cat "$T/server/app.jar")" = jar-v1 ]'
 teardown
 
 echo "(전송 실패) scp·ssh 가 중간에 실패하면 서버를 바꾸지 않고 멈춤"
