@@ -71,10 +71,12 @@ if [ "$NB" -gt 0 ]; then
   done
 fi
 label() { echo "${B_SRC[$1]}/${B_INC[$1]} → ${B_REM[$1]}"; }
-# 서버 폴더 바로 아래 파일의 해시 → "해시<TAB>이름". 폴더가 없으면 빈 출력, ssh 실패면 1
+# 서버 폴더 바로 아래 파일의 해시 → "해시<TAB>이름". 폴더가 없으면 빈 출력(첫 배포),
+# 있는데 들어가거나 읽을 수 없으면 2(권한 — 기존 파일을 '새 파일'로 보고 백업 없이 덮어쓰면 안 되니까), ssh 실패면 1
 remote_hashes() {
-  local out line
-  out=$("${SSH[@]}" "cd $(q "$1") 2>/dev/null || exit 0; find . -maxdepth 1 -type f -exec sha256sum {} +") || return 1
+  local out line rc d; d=$(q "$1")
+  out=$("${SSH[@]}" "if [ ! -e $d ] && [ ! -L $d ]; then exit 0; fi; cd $d 2>/dev/null || exit 3; find . -maxdepth 1 -type f -exec sha256sum {} + || exit 3") || {
+    rc=$?; [ "$rc" = 3 ] && return 2; return 1; }
   [ -n "$out" ] || return 0
   while IFS= read -r line; do
     case "$line" in \\*) continue ;; esac   # 이름에 특수 문자가 있어 escape된 줄은 건너뜀
@@ -82,13 +84,16 @@ remote_hashes() {
   done <<< "$out"
 }
 # 로컬과 서버 해시가 다른(서버에 없는 것 포함) 이름: $1 서버 $2 로컬
-diff_names() { awk -F'\t' 'NR==FNR{r[$2]=$1;next} r[$2]!=$1{print $2}' "$1" "$2"; }
+# (첫 파일이 비어 있으면 NR==FNR 이 둘째 파일에서도 참이 되므로 FILENAME 으로 가른다 — 서버 폴더가 없는 첫 배포)
+diff_names() { awk -F'\t' 'FILENAME==ARGV[1]{r[$2]=$1;next} r[$2]!=$1{print $2}' "$1" "$2"; }
 # 서버에만 있는(include에 맞는) 이름: $1 묶음 번호
 server_only() {
   local n
-  awk -F'\t' 'NR==FNR{l[$2]=1;next} !($2 in l){print $2}' "$WORK/b$1/local" "$WORK/b$1/remote" | while IFS= read -r n; do
+  awk -F'\t' 'FILENAME==ARGV[1]{l[$2]=1;next} !($2 in l){print $2}' "$WORK/b$1/local" "$WORK/b$1/remote" | while IFS= read -r n; do
+    # if 로 쓴다: 마지막 줄이 include 에 안 맞을 때 `[[ ]] && echo` 가 1을 돌려주면 set -e·pipefail 로
+    # 호출한 곳(only=$(...))에서 메시지 없이 끝난다(첫 배포가 남긴 *.bak-STAMP 때문에 두 번째 배포부터 멈췄다)
     # shellcheck disable=SC2053
-    [[ $n == ${B_INC[$1]} ]] && echo "$n"
+    if [[ $n == ${B_INC[$1]} ]]; then echo "$n"; fi
   done
 }
 join_lines() { paste -sd, - | sed 's/,/, /g'; }
@@ -99,7 +104,8 @@ if [ "$DRY" = 1 ]; then
   SSH=(ssh -i "$KEY" -o BatchMode=yes -o ConnectTimeout=10 "$HOST")
   i=0
   while [ "$i" -lt "$NB" ]; do
-    if remote_hashes "${B_REM[i]}" > "$WORK/b$i/remote" 2>/dev/null; then
+    rc=0; remote_hashes "${B_REM[i]}" > "$WORK/b$i/remote" 2>/dev/null || rc=$?
+    if [ "$rc" = 0 ]; then
       diff_names "$WORK/b$i/remote" "$WORK/b$i/local" > "$WORK/b$i/changed"
       echo "(dry-run) 같이 올릴 파일 [$(label "$i")]: 올릴 파일 ${B_N[i]}개, 서버와 내용이 다른 파일 $(wc -l < "$WORK/b$i/changed" | tr -d ' ')개"
       while IFS= read -r n; do
@@ -107,6 +113,8 @@ if [ "$DRY" = 1 ]; then
       done < "$WORK/b$i/changed"
       only=$(server_only "$i" | join_lines)
       [ -z "$only" ] || echo "    · 서버에만 있음(지우지 않음): $only"
+    elif [ "$rc" = 2 ]; then
+      echo "(dry-run) 같이 올릴 파일 [$(label "$i")]: 올릴 파일 ${B_N[i]}개 (서버 폴더에 들어갈 수 없어 비교는 건너뜀 — 권한을 고치기 전에는 실제 배포가 멈춥니다)"
     else
       echo "(dry-run) 같이 올릴 파일 [$(label "$i")]: 올릴 파일 ${B_N[i]}개 (서버에 연결하지 못해 비교는 건너뜀)"
     fi
@@ -177,7 +185,7 @@ echo "해시 일치: $LOCAL_HASH"
 # 같이 올릴 파일: 하나의 tar로 보내 서버에서 풀고 파일마다 해시를 로컬과 대조한다. 다르면 jar 교체 전에 멈춘다.
 # tar 안에서는 번호 이름(b<묶음>/<줄 번호>)을 쓴다 — macOS tar는 한글 파일 이름을 NFD로 바꿔 담아
 # 리눅스 서버에 다른 이름의 파일이 생긴다. 실제 이름은 교체 명령에서 따옴표로 넘긴다.
-FILES_SWAP=""; FILES_ROLLBACK=""
+FILES_BACKUP=""; FILES_SWAP=""; FILES_ROLLBACK=""
 if [ "$NB" -gt 0 ]; then
   FTMP="/tmp/devflow-$COMMIT-$STAMP-files"
   : > "$WORK/expect"; : > "$WORK/names"
@@ -208,19 +216,27 @@ if [ "$NB" -gt 0 ]; then
   # 서버의 지금 파일과 비교해 바뀌는 파일만 백업·교체한다(서버에만 있는 파일은 지우지 않고 보고만)
   i=0
   while [ "$i" -lt "$NB" ]; do
-    remote_hashes "${B_REM[i]}" > "$WORK/b$i/remote" || { echo "서버 파일 해시를 읽지 못했습니다: ${B_REM[i]}" >&2; "${SSH[@]}" "rm -rf $FTMP" || true; exit 1; }
+    rc=0; remote_hashes "${B_REM[i]}" > "$WORK/b$i/remote" || rc=$?
+    if [ "$rc" != 0 ]; then
+      if [ "$rc" = 2 ]; then echo "서버 폴더에 들어갈 수 없습니다(권한·파일 여부 확인): ${B_REM[i]} — 기존 파일을 백업 없이 덮어쓸 수 있어 멈춥니다." >&2
+      else echo "서버 파일 해시를 읽지 못했습니다: ${B_REM[i]}" >&2; fi
+      "${SSH[@]}" "rm -rf $FTMP" || true; exit 1
+    fi
     diff_names "$WORK/b$i/remote" "$WORK/b$i/local" > "$WORK/b$i/changed"
     rq=$(q "${B_REM[i]}"); oq=$(q "$OWNER")
-    FILES_SWAP+="[ -d $rq ] || sudo install -d -o $oq -g $oq -m 755 $rq; "
+    FILES_BACKUP+="[ -d $rq ] || sudo install -d -o $oq -g $oq -m 755 $rq; "
     while IFS= read -r n; do
       dst=$(q "${B_REM[i]}/$n"); bak=$(q "${B_REM[i]}/$n.bak-$STAMP")
+      k=$(n="$n" awk -F'\t' '$2==ENVIRON["n"]{print NR; exit}' "$WORK/b$i/local")
       if cut -f2 "$WORK/b$i/remote" | grep -qxF -- "$n"; then
-        FILES_SWAP+="sudo cp -p $dst $bak; "; FILES_ROLLBACK+="sudo cp -p $bak $dst; "
+        # 백업은 교체를 시작하기 전에 전부 끝낸다. 되돌리기는 백업이 있는 것만(교체가 도중에 멈춘 경우)
+        FILES_BACKUP+="sudo cp -p $dst $bak; "; FILES_ROLLBACK+="[ ! -e $bak ] || sudo cp -p $bak $dst; "
+        # 기존 파일의 모드(실행 비트 등)는 그대로 둔다
+        FILES_SWAP+="sudo install -o $oq -g $oq -m \"\$(stat -c %a $dst)\" $(q "$FTMP/b$i/$k") $dst; "
       else
         FILES_ROLLBACK+="sudo rm -f $dst; "   # 이번에 새로 생긴 파일
+        FILES_SWAP+="sudo install -o $oq -g $oq -m 644 $(q "$FTMP/b$i/$k") $dst; "
       fi
-      k=$(n="$n" awk -F'\t' '$2==ENVIRON["n"]{print NR; exit}' "$WORK/b$i/local")
-      FILES_SWAP+="sudo install -o $oq -g $oq -m 644 $(q "$FTMP/b$i/$k") $dst; "
     done < "$WORK/b$i/changed"
     nc=$(wc -l < "$WORK/b$i/changed" | tr -d ' ')
     echo "  [$(label "$i")] 올림 ${B_N[i]}개, 바뀜 ${nc}개$( [ "$nc" = 0 ] || echo ": $(join_lines < "$WORK/b$i/changed")")"
@@ -239,13 +255,16 @@ fill() { local t=$1; t=${t//\{tmp\}/$TMP}; t=${t//\{remote\}/$REMOTE}; t=${t//\{
 SWAP=$(fill "$(d swapCmd 'sudo cp -p {remote} {backup}; sudo install -o {owner} -g {owner} -m 644 {tmp} {remote}; rm -f {tmp}')")
 RESTART=$(fill "$(d restartCmd 'sudo systemctl restart {service}')")
 ROLLBACK=$(fill "$(d rollbackCmd 'sudo cp -p {backup} {remote} && sudo systemctl restart {service}')")
-# 같이 올릴 파일 교체는 swapCmd와 따로 붙인다(사용자가 swapCmd를 바꿔도 겹치지 않게) — 재시작 전에
+# 같이 올릴 파일 교체는 swapCmd와 따로 붙인다(사용자가 swapCmd를 바꿔도 겹치지 않게).
+# 순서: 파일 백업 전부 → 파일 교체 → jar 교체 → 재시작. 파일 쪽이 실패하면 jar는 그대로 남는다.
+# 서버 명령이 도중에 실패하면 반쯤 바뀐 상태일 수 있으니 되돌리기 명령을 보여 주고 멈춘다.
 if [ "$NB" -gt 0 ]; then
   ROLLBACK="$FILES_ROLLBACK$ROLLBACK"
-  "${SSH[@]}" "set -e; $SWAP; $FILES_SWAP; $RESTART"
+  CMD="set -e; $FILES_BACKUP$FILES_SWAP; $SWAP; $RESTART"
 else
-  "${SSH[@]}" "set -e; $SWAP; $RESTART"
+  CMD="set -e; $SWAP; $RESTART"
 fi
+"${SSH[@]}" "$CMD" || { echo "서버에서 교체·재시작 도중 실패했습니다 — 일부만 바뀌었을 수 있습니다. 되돌리기: ssh $HOST $(q "$ROLLBACK")" >&2; exit 1; }
 restart=$(date +%s)
 lap swap
 
